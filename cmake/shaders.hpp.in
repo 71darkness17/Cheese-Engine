@@ -1,0 +1,7 @@
+#pragma once
+#include <cstdint>
+
+namespace shaders {
+inline constexpr std::uint32_t vertex[] = {@vert_words@};
+inline constexpr std::uint32_t fragment[] = {@frag_words@};
+}  // namespace shaders

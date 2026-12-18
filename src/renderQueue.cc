@@ -11,7 +11,7 @@ bool RenderQueue::pop(RenderCommand& command) {
   if (queue.empty())
     return false;
 
-  command = queue.front();
+  command = std::move(queue.front());
 
   queue.pop();
 

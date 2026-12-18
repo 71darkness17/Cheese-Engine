@@ -1,0 +1,3 @@
+interface:
+  display_name: "Cheese Engine · Проверка игры"
+  short_description: "Сборка и тестирование механик без окна через CTest"

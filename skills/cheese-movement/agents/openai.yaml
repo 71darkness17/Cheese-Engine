@@ -1,0 +1,3 @@
+interface:
+  display_name: "Cheese Engine · Управление и физика"
+  short_description: "Движение, прыжки, силы, трение и отскок"

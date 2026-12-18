@@ -1,0 +1,11 @@
+add_executable(SlidingCube main.cpp)
+target_link_libraries(SlidingCube PRIVATE CheeseEngine)
+set_target_properties(SlidingCube PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+if(BUILD_TESTING)
+    add_executable(SlidingCubeTests tests.cpp)
+    target_link_libraries(SlidingCubeTests PRIVATE CheeseEngine)
+    foreach(case rest slide jump left_wall right_wall mass friction)
+        add_test(NAME SlidingCube.${case} COMMAND SlidingCubeTests ${case})
+    endforeach()
+endif()

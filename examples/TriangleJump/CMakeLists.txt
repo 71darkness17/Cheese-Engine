@@ -1,0 +1,11 @@
+add_executable(TriangleJump main.cpp)
+target_link_libraries(TriangleJump PRIVATE Cheese::CheeseEngine)
+set_target_properties(TriangleJump PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+if(BUILD_TESTING)
+    add_executable(TriangleJumpTests tests.cpp)
+    target_link_libraries(TriangleJumpTests PRIVATE Cheese::CheeseEngine)
+    foreach(case jump respawn course)
+        add_test(NAME TriangleJump.${case} COMMAND TriangleJumpTests ${case})
+    endforeach()
+endif()

@@ -36,29 +36,21 @@ The engine provides a modular foundation for developing 2D games. It is designed
 
 ## How to Install and Run
 
- - install the latest release package
- - install the latest shaders archive
- - unpack shaders dir in your project dir
- - install [entt](https://github.com/skypjack/entt) and [glm](https://github.com/g-truc/glm) from oficial websites or github
- - add to your CMakeLists:
-```cmake
-target_include_directories({YOUR_TARGET}
-    PRIVATE
-        /usr/include # or replace usr with your installation path
-)
+[Игровой API на русском · руководство для разработчиков и моделей](API.md)
 
-target_link_directories(YOUR_TARGET}
-    PRIVATE
-        /usr/lib     # or replace usr with your installation path
-)
+Build with CMake 3.28+, a C++20 compiler and Vulkan development files. The engine resolves GLFW, GLM and EnTT privately. It embeds its compiled shaders. For Debug builds, install the Vulkan validation layer.
 
-target_link_libraries(YOUR_TARGET}
-    PRIVATE
-        CheeseEngine
-)
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+./build/bin/ThreeCoins
 ```
 
+Include [<code>cheese/cheese.hpp</code>](include/cheese/cheese.hpp) in your game and link the target against `Cheese::CheeseEngine`. The headers under `inc/` are internal. See [Three Coins](examples/ThreeCoins/main.cpp) for a complete single-file game or [Sliding Cube](examples/SlidingCube/README.md) for a physics example with tests.
+
 ---
+
 ### AI Setup & Configuration
 
 To enable the AI-assisted development features (powered by Google Gemini), follow these steps to configure the **Continue** plugin for **VS Code**.

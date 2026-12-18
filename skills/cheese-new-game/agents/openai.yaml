@@ -1,0 +1,3 @@
+interface:
+  display_name: "Cheese Engine · Новая игра"
+  short_description: "Создание игры и подключение к сборке CMake"

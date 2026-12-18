@@ -240,9 +240,9 @@ void PhysicsSystem::checkCollisions() {
       } else if (cc1.shapeType == BodyShape::Circle && cc2.shapeType == BodyShape::Circle) {
         collideCircleVsCircle(e1, tc1, *cc1.getCircle(), e2, tc2, *cc2.getCircle());
       } else if (cc1.shapeType == BodyShape::Circle && cc2.shapeType == BodyShape::Polygon) {
-        collideCircleVsPolygon(e1, tc1, *cc1.getCircle(), e2, tc2, *cc2.getPolygon(), false);
+        collideCircleVsPolygon(e1, tc1, *cc1.getCircle(), e2, tc2, *cc2.getPolygon());
       } else if (cc1.shapeType == BodyShape::Polygon && cc2.shapeType == BodyShape::Circle) {
-        collideCircleVsPolygon(e2, tc2, *cc2.getCircle(), e1, tc1, *cc1.getPolygon(), true);
+        collideCircleVsPolygon(e2, tc2, *cc2.getCircle(), e1, tc1, *cc1.getPolygon());
       }
     }
   }
@@ -272,7 +272,7 @@ bool PhysicsSystem::collideCircleVsCircle(entt::entity e1, const TransformCompon
 bool PhysicsSystem::collideCircleVsPolygon(entt::entity e1, const TransformComponent& tc1,
                                            const CircleGeometry& geometry1, entt::entity e2,
                                            const TransformComponent& tc2,
-                                           const PolygonGeometry& geometry2, bool flipNormal) {
+                                           const PolygonGeometry& geometry2) {
   tc1.updateMatrix();
   tc2.updateMatrix();
 
@@ -364,15 +364,9 @@ bool PhysicsSystem::collideCircleVsPolygon(entt::entity e1, const TransformCompo
   float penetration = min_overlap;
 
   glm::vec2 poly_to_circle = circle_center - tc2.position;
-  if (flipNormal) {
-    if (glm::dot(collision_normal, poly_to_circle) < 0.0f) {
-      collision_normal = -collision_normal;
-    }
-  } else {
-    if (glm::dot(collision_normal, poly_to_circle) > 0.0f) {
-      collision_normal = -collision_normal;
-    }
-  }
+  // The caller already puts the circle first, independent of registry order.
+  if (glm::dot(collision_normal, poly_to_circle) > 0.0f)
+    collision_normal = -collision_normal;
   bool isTrigger1 = registry->get<ColliderComponent>(e1).isTrigger;
   bool isTrigger2 = registry->get<ColliderComponent>(e2).isTrigger;
   processImpulseAndPushback(e1, e2, collision_normal, penetration, isTrigger1, isTrigger2);

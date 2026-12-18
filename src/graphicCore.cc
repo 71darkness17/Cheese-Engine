@@ -1,11 +1,12 @@
 #include "graphicCore.hpp"
 
+#include <cmath>
+#include <numbers>
+
 #define STB_IMAGE_IMPLEMENTATION
 #include <external/stb_image.h>
 
-/* Graphics Api start/stop definition */
-
-/* --- */
+#include "shaders.hpp"
 
 VkResult GraphicCore::CreateDebugUtilsMessengerEXT(
   VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo,
@@ -29,83 +30,108 @@ void GraphicCore::DestroyDebugUtilsMessengerEXT(VkInstance instance,
   }
 }
 
-GraphicCore::GraphicCore(GLFWwindow* window)
-  : window(window), vertices(MAX_VERTICES), indices(MAX_INDICES) {
+GraphicCore::GraphicCore(GLFWwindow* window, glm::vec3 background, bool srgbColors)
+  : window(window), background(background), srgbColors(srgbColors) {
   camera.position = {WIDTH / 2.0f, HEIGHT / 2.0f};
   camera.zoom     = 1.0f;
   addDefaultTexture();
 }
 
+GraphicCore::~GraphicCore() {
+  stopGraphicThread();
+  for (auto& array : textureArrays)
+    for (auto* pixels : array.pixels) stbi_image_free(pixels);
+}
+
 void GraphicCore::run() {
-  initWindow();
-  initVulkan();
-  mainLoop();
-  cleanup();
+  try {
+    mainLoop();
+  } catch (...) {
+    renderError  = std::current_exception();
+    renderFailed = true;
+  }
+}
+
+void GraphicCore::checkError() const {
+  if (renderFailed)
+    std::rethrow_exception(renderError);
+}
+
+glm::vec3 GraphicCore::attachmentColor(glm::vec3 color) const {
+  // Vulkan encodes linear shader outputs only for sRGB attachments.
+  if (!srgbColors || (swapChainImageFormat != VK_FORMAT_B8G8R8A8_SRGB &&
+                      swapChainImageFormat != VK_FORMAT_R8G8B8A8_SRGB &&
+                      swapChainImageFormat != VK_FORMAT_A8B8G8R8_SRGB_PACK32))
+    return color;
+
+  auto linear = [](float c) {
+    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+  };
+  return {linear(color.r), linear(color.g), linear(color.b)};
 }
 
 uint32_t GraphicCore::addRectangle(glm::vec2 position, float width, float height, glm::vec3 color) {
-  RenderCommand cmd;
-  cmd.type = AddRect;
-  cmd.data = RenderCommand::AddRect{
-    .position = position, .width = width, .height = height, .color = color, .index = nextFigureHex};
-  renderQueue.push(cmd);
+  renderQueue.push(
+    {AddRect, RenderCommand::AddRect{position, width, height, color, nextFigureHex}});
   return nextFigureHex++;
-}
-
-void GraphicCore::_addRectangle(glm::vec2 position, float width, float height, glm::vec3 color,
-                                uint32_t index) {
-  std::lock_guard<std::mutex> verticesLock(verticesMutex);
-  size_t startNum           = verticesCount;
-  vertices[verticesCount++] = {position, color};
-  vertices[verticesCount++] = {position + glm::vec2(width, 0), color};
-  vertices[verticesCount++] = {position + glm::vec2(width, height), color};
-  vertices[verticesCount++] = {position + glm::vec2(0, height), color};
-
-  size_t startIndex        = indicesToDraw;
-  indices[indicesToDraw++] = startNum;
-  indices[indicesToDraw++] = startNum + 1;
-  indices[indicesToDraw++] = startNum + 2;
-  indices[indicesToDraw++] = startNum + 2;
-  indices[indicesToDraw++] = startNum + 3;
-  indices[indicesToDraw++] = startNum;
-
-  figures[index] = {.vertexOffset = startNum,
-                    .vertexCount  = 4,
-                    .firstIndex   = startIndex,
-                    .indexCount   = 6,
-                    .model        = glm::mat4(1.0f)};
-
-  verticesChanged = true;
 }
 
 uint32_t GraphicCore::addTriangle(std::array<glm::vec2, 3> positions, glm::vec3 color) {
-  RenderCommand cmd;
-  cmd.type = AddTriangle;
-  cmd.data = RenderCommand::AddTri{.positions = positions, .color = color, .index = nextFigureHex};
-  renderQueue.push(cmd);
-
+  renderQueue.push({AddTriangle, RenderCommand::AddTri{positions, color, nextFigureHex}});
   return nextFigureHex++;
 }
 
-void GraphicCore::_addTriangle(std::array<glm::vec2, 3> positions, glm::vec3 color,
-                               uint32_t index) {
-  std::lock_guard<std::mutex> verticesLock(verticesMutex);
-  size_t startNum           = verticesCount;
-  vertices[verticesCount++] = {positions[0], color};
-  vertices[verticesCount++] = {positions[1], color};
-  vertices[verticesCount++] = {positions[2], color};
+uint32_t GraphicCore::addCircle(glm::vec2 center, float radius, glm::vec3 color) {
+  renderQueue.push({AddCircle, RenderCommand::AddCircle{center, radius, color, nextFigureHex}});
+  return nextFigureHex++;
+}
 
-  size_t startIndex        = indicesToDraw;
-  indices[indicesToDraw++] = startNum;
-  indices[indicesToDraw++] = startNum + 1;
-  indices[indicesToDraw++] = startNum + 2;
+void GraphicCore::_addCircle(const RenderCommand::AddCircle& data) {
+  std::array<glm::vec2, CIRCLE_SEGMENTS + 1> points;
+  points[0] = data.center;
+  for (size_t i = 0; i < CIRCLE_SEGMENTS; ++i) {
+    const float angle = 2.0f * std::numbers::pi_v<float> * i / CIRCLE_SEGMENTS;
+    points[i + 1]     = data.center + data.radius * glm::vec2(std::cos(angle), std::sin(angle));
+  }
+  addFan(data.index, points, data.color, true);
+}
 
-  figures[index] = {.vertexOffset = startNum,
-                    .vertexCount  = 3,
-                    .firstIndex   = startIndex,
-                    .indexCount   = 3,
+void GraphicCore::addFan(uint32_t index, std::span<const glm::vec2> points, glm::vec3 color,
+                         bool close) {
+  const size_t count = 3 * (points.size() - 2 + close);
+  if (points.size() > MAX_VERTICES - vertices.size() || count > MAX_INDICES - indices.size())
+    throw std::length_error("Scene exceeds the renderer's geometry capacity");
+
+  figures[index] = {.vertexOffset = vertices.size(),
+                    .vertexCount  = static_cast<uint32_t>(points.size()),
+                    .firstIndex   = indices.size(),
+                    .indexCount   = static_cast<uint32_t>(count),
                     .model        = glm::mat4(1.0f)};
 
+  const auto rgb = attachmentColor(color);
+  for (auto point : points) vertices.push_back({point, rgb, {0, 0}});
+
+  // Local indices stay valid when earlier figures are removed. A circle closes the
+  // final sector back to the first rim vertex; triangles and rectangles do not.
+  for (size_t i = 1; i + 1 < points.size(); ++i)
+    indices.insert(indices.end(), {0, static_cast<uint16_t>(i), static_cast<uint16_t>(i + 1)});
+  if (close)
+    indices.insert(indices.end(), {0, static_cast<uint16_t>(points.size() - 1), 1});
+  verticesChanged = indicesChanged = true;
+}
+
+void GraphicCore::setColor(uint32_t index, glm::vec3 color) {
+  renderQueue.push({SetColor, RenderCommand::Color{index, color}});
+}
+
+void GraphicCore::_setColor(uint32_t index, glm::vec3 color) {
+  auto it = figures.find(index);
+  if (it == figures.end())
+    return;
+
+  const auto& fig = it->second;
+  const auto rgb  = attachmentColor(color);
+  for (size_t i = 0; i < fig.vertexCount; ++i) vertices[fig.vertexOffset + i].color = rgb;
   verticesChanged = true;
 }
 
@@ -117,41 +143,23 @@ void GraphicCore::removeFigure(uint32_t index) {
 }
 
 void GraphicCore::_removeFigure(uint32_t index) {
-  std::lock_guard<std::mutex> verticesLock(verticesMutex);
-  if (figures.count(index) == 0)
+  auto it = figures.find(index);
+  if (it == figures.end())
     return;
 
-  FigureDesc fig = figures[index];
-  figures.erase(index);
-  size_t vertexCount = 3;
-  if (fig.indexCount == 6)
-    vertexCount = 4;
-  for (size_t i = 0; i < fig.indexCount; ++i) {
-    indices.erase(indices.begin() + fig.firstIndex);
-  }
-  for (size_t i = 0; i < vertexCount; ++i) {
-    vertices.erase(vertices.begin() + fig.vertexOffset);
-  }
-
-  for (auto& i : indices) {
-    if (i >= fig.vertexOffset + vertexCount) {
-      i -= vertexCount;
+  const auto fig = it->second;
+  figures.erase(it);
+  const auto firstVertex = vertices.begin() + fig.vertexOffset;
+  const auto firstIndex  = indices.begin() + fig.firstIndex;
+  vertices.erase(firstVertex, firstVertex + fig.vertexCount);
+  indices.erase(firstIndex, firstIndex + fig.indexCount);
+  for (auto& [id, desc] : figures) {
+    if (desc.vertexOffset > fig.vertexOffset) {
+      desc.vertexOffset -= fig.vertexCount;
+      desc.firstIndex -= fig.indexCount;
     }
   }
-
-  indicesToDraw -= fig.indexCount;
-  verticesCount -= vertexCount;
-  vertices.resize(MAX_VERTICES);
-  indices.resize(MAX_INDICES);
-
-  for (auto& [hex, desc] : figures) {
-    if (desc.firstIndex > fig.firstIndex)
-      desc.firstIndex -= fig.indexCount;
-    if (desc.vertexOffset > fig.vertexOffset)
-      desc.vertexOffset -= vertexCount;
-  }
-
-  verticesChanged = true;
+  verticesChanged = indicesChanged = true;
 }
 
 void GraphicCore::setTransform(uint32_t index, const glm::mat4& transform) {
@@ -209,7 +217,11 @@ TextureDescriptor GraphicCore::addTexture(const std::string& path) {
 }
 
 void GraphicCore::addDefaultTexture() {
-  stbi_uc* pixels = new stbi_uc[4]{255, 255, 255, 255};
+  // The upload path releases all pixels with stbi_image_free.
+  auto* pixels = static_cast<stbi_uc*>(std::malloc(4));
+  if (!pixels)
+    throw std::bad_alloc();
+  std::memset(pixels, 255, 4);
   uint32_t arrayId;
   VkExtent2D extent = {.width = 1, .height = 1};
   textureArrays.push_back(TextureArray{.extent = extent});
@@ -229,28 +241,38 @@ void GraphicCore::setTexture(uint32_t figureIndex, TextureDescriptor textureDesc
 }
 
 void GraphicCore::_setTexture(uint32_t figureIndex, TextureDescriptor textureDescriptor,
-                              std::vector<glm::vec2> texCoords) {
-  if (figures.count(figureIndex) == 0)
+                              const std::vector<glm::vec2>& texCoords) {
+  auto it = figures.find(figureIndex);
+  if (it == figures.end())
     return;
-  figures[figureIndex].textureHandler =
-    (textureDescriptor.arrayId << 16) | textureDescriptor.layerId;
-  for (size_t i = 0; i < figures[figureIndex].vertexCount; ++i) {
-    vertices[figures[figureIndex].vertexOffset + i].texCoord = texCoords[i];
-  }
+  auto& fig = it->second;
+  if (texCoords.size() != fig.vertexCount)
+    throw std::invalid_argument("Expected one texture coordinate per vertex");
+  fig.textureHandler = (textureDescriptor.arrayId << 16) | textureDescriptor.layerId;
+  for (size_t i = 0; i < fig.vertexCount; ++i)
+    vertices[fig.vertexOffset + i].texCoord = texCoords[i];
   verticesChanged = true;
 }
 
 void GraphicCore::startGraphicThread() {
-  graphicThread = std::thread(&GraphicCore::run, this);
+  if (graphicThread.joinable() || isStopped)
+    throw std::logic_error("Renderer has already started or stopped");
+  initWindow();
+  // Initialization uses GLFW window functions and reports errors on the caller's thread.
+  initVulkan();
+  graphicThread = std::thread([this] { run(); });
 }
 
 void GraphicCore::stopGraphicThread() {
-  {
-    std::lock_guard<std::mutex> stopLock(stopMutex);
-    isStopped = true;
-  }
+  if (isStopped.exchange(true))
+    return;
   if (graphicThread.joinable())
     graphicThread.join();
+  if (window && glfwGetWindowUserPointer(window) == this) {
+    glfwSetFramebufferSizeCallback(window, nullptr);
+    glfwSetWindowUserPointer(window, nullptr);
+  }
+  cleanup();
 }
 
 VkVertexInputBindingDescription GraphicCore::Vertex::getBindingDescription() {
@@ -287,23 +309,11 @@ bool GraphicCore::QueueFamilyIndicies::isComplete() {
   return graphicFamily.has_value() && presentFamily.has_value();
 }
 
-std::vector<char> GraphicCore::readFile(const std::string& filename) {
-  std::ifstream file(filename, std::ios::ate | std::ios::binary);
-
-  if (!file.is_open()) {
-    throw std::runtime_error("failed to open file!");
-  }
-
-  size_t fileSize = static_cast<size_t>(file.tellg());
-  std::vector<char> buffer(fileSize);
-  file.seekg(0);
-  file.read(buffer.data(), fileSize);
-
-  file.close();
-  return buffer;
-}
-
 void GraphicCore::initWindow() {
+  int width, height;
+  glfwGetFramebufferSize(window, &width, &height);
+  framebufferWidth  = width;
+  framebufferHeight = height;
   glfwSetWindowUserPointer(window, this);
   glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
 }
@@ -348,16 +358,16 @@ void GraphicCore::createSurface() {
 }
 
 void GraphicCore::mainLoop() {
-  while (!glfwWindowShouldClose(window) && !isStopped) {
+  while (!isStopped) {
     pollRenderQueue();
     drawFrame();
   }
-
-  vkDeviceWaitIdle(device);
 }
 
 void GraphicCore::framebufferSizeCallback(GLFWwindow* window, int width, int height) {
   auto app                = reinterpret_cast<GraphicCore*>(glfwGetWindowUserPointer(window));
+  app->framebufferWidth   = width;
+  app->framebufferHeight  = height;
   app->framebufferResized = true;
 }
 
@@ -373,11 +383,10 @@ void GraphicCore::drawFrame() {
     vkAcquireNextImageKHR(device, swapChain, UINT64_MAX, imageAvailableSemaphores[currentFrame],
                           VK_NULL_HANDLE, &imageIndex);
 
-  if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || framebufferResized) {
-    framebufferResized = false;
+  if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     recreateSwapChain();
     return;
-  } else if (result != VK_SUCCESS) {
+  } else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
     throw std::runtime_error("failed to acquire swapchain image");
   }
 
@@ -420,7 +429,13 @@ void GraphicCore::drawFrame() {
   presentInfo.pSwapchains        = swapChains;
   presentInfo.pImageIndices      = &imageIndex;
 
-  vkQueuePresentKHR(presentQueue, &presentInfo);
+  // An acquired image must consume its semaphore even when a resize is pending.
+  const auto presented = vkQueuePresentKHR(presentQueue, &presentInfo);
+  if (presented != VK_SUCCESS && presented != VK_SUBOPTIMAL_KHR &&
+      presented != VK_ERROR_OUT_OF_DATE_KHR)
+    throw std::runtime_error("Failed to present swapchain image");
+  if (framebufferResized.exchange(false) || result == VK_SUBOPTIMAL_KHR || presented != VK_SUCCESS)
+    recreateSwapChain();
 
   currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
 }
@@ -430,13 +445,25 @@ void GraphicCore::pollRenderQueue() {
   while (renderQueue.pop(cmd)) {
     switch (cmd.type) {
       case AddRect: {
-        auto& data = std::get<RenderCommand::AddRect>(cmd.data);
-        _addRectangle(data.position, data.width, data.height, data.color, data.index);
+        const auto& r = std::get<RenderCommand::AddRect>(cmd.data);
+        const std::array points{r.position, r.position + glm::vec2(r.width, 0),
+                                r.position + glm::vec2(r.width, r.height),
+                                r.position + glm::vec2(0, r.height)};
+        addFan(r.index, points, r.color);
         break;
       }
       case AddTriangle: {
-        auto& data = std::get<RenderCommand::AddTri>(cmd.data);
-        _addTriangle(data.positions, data.color, data.index);
+        const auto& tri = std::get<RenderCommand::AddTri>(cmd.data);
+        addFan(tri.index, tri.positions, tri.color);
+        break;
+      }
+      case AddCircle: {
+        _addCircle(std::get<RenderCommand::AddCircle>(cmd.data));
+        break;
+      }
+      case SetColor: {
+        const auto& data = std::get<RenderCommand::Color>(cmd.data);
+        _setColor(data.index, data.color);
         break;
       }
       case RemoveFig: {
@@ -466,6 +493,20 @@ void GraphicCore::pollRenderQueue() {
 }
 
 void GraphicCore::cleanup() {
+  if (device != VK_NULL_HANDLE) {
+    vkDeviceWaitIdle(device);
+    cleanupDevice();
+  }
+  if (instance != VK_NULL_HANDLE) {
+    if (debugMessenger != VK_NULL_HANDLE)
+      DestroyDebugUtilsMessengerEXT(instance, debugMessenger, nullptr);
+    if (surface != VK_NULL_HANDLE)
+      vkDestroySurfaceKHR(instance, surface, nullptr);
+    vkDestroyInstance(instance, nullptr);
+  }
+}
+
+void GraphicCore::cleanupDevice() {
   for (size_t i = 0; i != imageAvailableSemaphores.size(); i++) {
     vkDestroySemaphore(device, imageAvailableSemaphores[i], nullptr);
     vkDestroySemaphore(device, renderFinishedSemaphores[i], nullptr);
@@ -487,7 +528,7 @@ void GraphicCore::cleanup() {
   vkDestroyBuffer(device, stagingVertexBuffer, nullptr);
   vkFreeMemory(device, stagingVertexBufferMemory, nullptr);
 
-  for (int i = 0; i != MAX_FRAMES_IN_FLIGHT; ++i) {
+  for (size_t i = 0; i < uniformBuffers.size(); ++i) {
     vkDestroyBuffer(device, uniformBuffers[i], nullptr);
     vkFreeMemory(device, uniformBuffersMemory[i], nullptr);
   }
@@ -504,12 +545,6 @@ void GraphicCore::cleanup() {
   vkDestroyCommandPool(device, commandPool, nullptr);
 
   vkDestroyDevice(device, nullptr);
-
-  if (enableValidationLayers)
-    DestroyDebugUtilsMessengerEXT(instance, debugMessenger, nullptr);
-
-  vkDestroySurfaceKHR(instance, surface, nullptr);
-  vkDestroyInstance(instance, nullptr);
 }
 
 bool GraphicCore::checkExtensionsSupport(const uint32_t extCount, const char** extToCheck) {
@@ -536,7 +571,7 @@ void GraphicCore::createLogicalDevice() {
   for (uint32_t queueFamily : uniqueQueueFamilies) {
     VkDeviceQueueCreateInfo queueCreateInfo{};
     queueCreateInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queueCreateInfo.queueFamilyIndex = indicies.graphicFamily.value();
+    queueCreateInfo.queueFamilyIndex = queueFamily;
     queueCreateInfo.queueCount       = 1;
     queueCreateInfo.pQueuePriorities = &queuePriority;
     queueCreateInfos.push_back(queueCreateInfo);
@@ -633,23 +668,30 @@ void GraphicCore::cleanupSwapChain() {
     vkDestroyFramebuffer(device, framebuffer, nullptr);
   }
 
-  vkFreeCommandBuffers(device, commandPool, static_cast<uint32_t>(commandBuffers.size()),
-                       commandBuffers.data());
+  swapChainFramebuffers.clear();
+  if (!commandBuffers.empty()) {
+    vkFreeCommandBuffers(device, commandPool, static_cast<uint32_t>(commandBuffers.size()),
+                         commandBuffers.data());
+    commandBuffers.clear();
+  }
 
   vkDestroyPipeline(device, graphicsPipeline, nullptr);
   vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
   vkDestroyRenderPass(device, renderPass, nullptr);
+  graphicsPipeline = VK_NULL_HANDLE;
+  pipelineLayout = VK_NULL_HANDLE;
+  renderPass = VK_NULL_HANDLE;
   for (auto imageView : swapChainImageViews) {
     vkDestroyImageView(device, imageView, nullptr);
   }
+  swapChainImageViews.clear();
 }
 
 void GraphicCore::recreateSwapChain() {
-  int width = 0, height = 0;
-  glfwGetFramebufferSize(window, &width, &height);
-  while (width == 0 || height == 0) {
-    glfwGetFramebufferSize(window, &width, &height);
-    glfwWaitEvents();
+  while (framebufferWidth == 0 || framebufferHeight == 0) {
+    if (isStopped)
+      return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
   }
 
   vkDeviceWaitIdle(device);
@@ -657,6 +699,7 @@ void GraphicCore::recreateSwapChain() {
   cleanupSwapChain();
 
   createSwapChain();
+  imagesInFlight.assign(swapChainImages.size(), VK_NULL_HANDLE);
   createImageViews();
   createRenderPass();
   createGraphicsPipeline();
@@ -743,10 +786,8 @@ void GraphicCore::createDescriptorSetLayout() {
 }
 
 void GraphicCore::createGraphicsPipeline() {
-  auto vertShaderCode             = readFile(std::string(SHADER_DIR) + "/vert.spv");
-  auto fragShaderCode             = readFile(std::string(SHADER_DIR) + "/frag.spv");
-  VkShaderModule vertShaderModule = createShaderModule(vertShaderCode);
-  VkShaderModule fragShaderModule = createShaderModule(fragShaderCode);
+  VkShaderModule vertShaderModule = createShaderModule(shaders::vertex);
+  VkShaderModule fragShaderModule = createShaderModule(shaders::fragment);
 
   VkPipelineShaderStageCreateInfo vertShaderStageInfo{};
   vertShaderStageInfo.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -939,43 +980,21 @@ void GraphicCore::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
 }
 
 void GraphicCore::createVertexBuffer() {
-  std::lock_guard<std::mutex> verticesLock(verticesMutex);
-
-  VkDeviceSize bufferSize = sizeof(Vertex) * vertices.size();
-  VkMemoryPropertyFlags propertyFlags =
-    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-
-  createBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, propertyFlags, stagingVertexBuffer,
-               stagingVertexBufferMemory);
-
-  void* data;
-  vkMapMemory(device, stagingVertexBufferMemory, 0, sizeof(Vertex) * vertices.size(), 0, &data);
-  memcpy(data, vertices.data(), sizeof(Vertex) * vertices.size());
-  vkUnmapMemory(device, stagingVertexBufferMemory);
-
-  createBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+  const VkDeviceSize capacity = sizeof(Vertex) * MAX_VERTICES;
+  createBuffer(capacity, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+               stagingVertexBuffer, stagingVertexBufferMemory);
+  createBuffer(capacity, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, vertexBuffer, vertexBufferMemory);
-
-  copyBuffer(stagingVertexBuffer, vertexBuffer, bufferSize);
 }
 
 void GraphicCore::createIndexBuffer() {
-  VkDeviceSize bufferSize = sizeof(uint16_t) * indices.size();
-  VkMemoryPropertyFlags propertyFlags =
-    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-
-  createBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, propertyFlags, stagingIndexBuffer,
-               stagingIndexBufferMemory);
-
-  void* data;
-  vkMapMemory(device, stagingIndexBufferMemory, 0, bufferSize, 0, &data);
-  memcpy(data, indices.data(), bufferSize);
-  vkUnmapMemory(device, stagingIndexBufferMemory);
-
-  createBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+  const VkDeviceSize capacity = sizeof(uint16_t) * MAX_INDICES;
+  createBuffer(capacity, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+               stagingIndexBuffer, stagingIndexBufferMemory);
+  createBuffer(capacity, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, indexBuffer, indexBufferMemory);
-
-  copyBuffer(stagingIndexBuffer, indexBuffer, bufferSize);
 }
 
 void GraphicCore::createImage(uint32_t width, uint32_t height, VkFormat format,
@@ -1032,6 +1051,7 @@ void GraphicCore::createTextureImage() {
     for (int i = 0; i != textureArray.layersCount; ++i) {
       memcpy(mappedData + i * layerSize, textureArray.pixels[i], static_cast<size_t>(layerSize));
       stbi_image_free(textureArray.pixels[i]);
+      textureArray.pixels[i] = nullptr;
     }
     vkUnmapMemory(device, stagingBufferMemory);
 
@@ -1233,25 +1253,29 @@ void GraphicCore::updateUniformBuffer(uint32_t currentImage) {
 }
 
 void GraphicCore::updateVertexBuffer() {
-  if (verticesChanged) {
-    std::lock_guard<std::mutex> verticesLock(verticesMutex);
-    void* vertexData;
-    vkMapMemory(device, stagingVertexBufferMemory, 0, sizeof(Vertex) * vertices.size(), 0,
-                &vertexData);
-    memcpy(vertexData, vertices.data(), sizeof(Vertex) * vertices.size());
-    vkUnmapMemory(device, stagingVertexBufferMemory);
+  if (!verticesChanged && !indicesChanged)
+    return;
+  // The geometry buffers are shared by all frames in flight.
+  vkQueueWaitIdle(graphicsQueue);
+  const auto upload = [&](const auto& items, VkDeviceMemory memory, VkBuffer staging,
+                          VkBuffer dest) {
+    if (items.empty())
+      return;
 
-    copyBuffer(stagingVertexBuffer, vertexBuffer, sizeof(Vertex) * vertices.size());
+    const size_t bytes = sizeof(items[0]) * items.size();
+    void* data;
+    if (vkMapMemory(device, memory, 0, bytes, 0, &data) != VK_SUCCESS)
+      throw std::runtime_error("Failed to map geometry staging buffer");
+    std::memcpy(data, items.data(), bytes);
+    vkUnmapMemory(device, memory);
+    copyBuffer(staging, dest, bytes);
+  };
 
-    void* indexData;
-    vkMapMemory(device, stagingIndexBufferMemory, 0, sizeof(uint16_t) * indices.size(), 0,
-                &indexData);
-    memcpy(indexData, indices.data(), sizeof(uint16_t) * indices.size());
-    vkUnmapMemory(device, stagingIndexBufferMemory);
-
-    copyBuffer(stagingIndexBuffer, indexBuffer, sizeof(uint16_t) * indices.size());
-    verticesChanged = false;
-  }
+  if (verticesChanged)
+    upload(vertices, stagingVertexBufferMemory, stagingVertexBuffer, vertexBuffer);
+  if (indicesChanged)
+    upload(indices, stagingIndexBufferMemory, stagingIndexBuffer, indexBuffer);
+  verticesChanged = indicesChanged = false;
 }
 
 void GraphicCore::createDescriptorPool() {
@@ -1296,7 +1320,6 @@ void GraphicCore::createDescriptorSets() {
       imageInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       imageInfos[i].imageView   = textureArrays[i].imageView;
       imageInfos[i].sampler     = textureArrays[i].sampler;
-      std::cout << "extent: " << textureArrays[i].extent.width << '\n';
     }
     for (size_t i = textureArrays.size(); i < MAX_IMAGE_ARRAYS; ++i) {
       imageInfos[i] = imageInfos[0];
@@ -1361,7 +1384,8 @@ void GraphicCore::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t im
   renderPassInfo.framebuffer       = swapChainFramebuffers[imageIndex];
   renderPassInfo.renderArea.offset = {0, 0};
   renderPassInfo.renderArea.extent = swapChainExtent;
-  VkClearValue clearColor          = {0.0f, 0.0f, 0.0f, 1.0f};
+  const auto rgb = attachmentColor(background);
+  VkClearValue clearColor = {rgb.r, rgb.g, rgb.b, 1.0f};
   renderPassInfo.clearValueCount   = 1;
   renderPassInfo.pClearValues      = &clearColor;
 
@@ -1381,7 +1405,8 @@ void GraphicCore::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t im
     vkCmdPushConstants(commandBuffer, pipelineLayout,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc),
                        &pc);
-    vkCmdDrawIndexed(commandBuffer, figure.indexCount, 1, figure.firstIndex, 0, 0);
+    vkCmdDrawIndexed(commandBuffer, figure.indexCount, 1, figure.firstIndex,
+                     static_cast<int32_t>(figure.vertexOffset), 0);
   }
 
   vkCmdEndRenderPass(commandBuffer);
@@ -1428,11 +1453,11 @@ void GraphicCore::createSyncObjects() {
   }
 }
 
-VkShaderModule GraphicCore::createShaderModule(const std::vector<char>& code) {
+VkShaderModule GraphicCore::createShaderModule(std::span<const uint32_t> code) {
   VkShaderModuleCreateInfo createInfo{};
   createInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  createInfo.codeSize = code.size();
-  createInfo.pCode    = reinterpret_cast<const uint32_t*>(code.data());
+  createInfo.codeSize = code.size_bytes();
+  createInfo.pCode    = code.data();
   VkShaderModule shaderModule;
   if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
     throw std::runtime_error("failed to create shader module!");
@@ -1581,11 +1606,8 @@ VkExtent2D GraphicCore::chooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabil
   if (capabilities.currentExtent.width != UINT32_MAX) {
     return capabilities.currentExtent;
   } else {
-    int width, height;
-    glfwGetFramebufferSize(window, &width, &height);
-
-    VkExtent2D actualExtent = {.width  = static_cast<uint32_t>(width),
-                               .height = static_cast<uint32_t>(height)};
+    VkExtent2D actualExtent = {.width  = static_cast<uint32_t>(framebufferWidth.load()),
+                               .height = static_cast<uint32_t>(framebufferHeight.load())};
     actualExtent.width      = std::max(capabilities.minImageExtent.width,
                                        std::min(capabilities.maxImageExtent.width, actualExtent.width));
     actualExtent.height =
@@ -1601,6 +1623,8 @@ std::vector<const char*> GraphicCore::getRequiredExtensions() {
   const char** glfwExtensions;
 
   glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
+  if (!glfwExtensions)
+    throw std::runtime_error("GLFW did not provide Vulkan surface extensions");
   std::vector<const char*> extensions(glfwExtensions, glfwExtensions + glfwExtensionCount);
 
   if (enableValidationLayers) {
